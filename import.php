@@ -1,111 +1,124 @@
-<?
-require_once($_SERVER['DOCUMENT_ROOT'] . '/bitrix/modules/main/include/prolog_before.php');
+<?php
+
+if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+    echo json_encode(['RESULT' => 'error', 'MESSAGE' => 'method not allowed']);
+    die();
+}
+
+require_once($_SERVER['DOCUMENT_ROOT'] . "/bitrix/modules/main/include/prolog_before.php");
+
+use Bitrix\Main\Application;
+use Bitrix\Main\Diag\Debug;
+
+$logFilePath = $_SERVER['DOCUMENT_ROOT'] . '/local/logs/import_notifications-'. date('Y-m-d') . '.log';
 
 $token = 'API_KEY_CHANGE_ME'; // Храните в настройках модуля или константах
 $apiKey = $_SERVER['HTTP_X_API_SECRET'] ?? $_POST['api_key'] ?? '';
 
-if ($apiKey !== $token) {
-    http_response_code(403);
-    header('Content-Type: application/json; charset=UTF-8');
-    echo json_encode(['RES' => 'err', 'MESS' => 'invalid api key']);
+if (empty($apiKey) || $apiKey !== $token) {
+    Debug::writeToFile([
+        'level'   => 'SECURITY',
+        'message' => 'unauthorized access attempt',
+    ], 'AuthFail', $logFilePath);
+
+    echo json_encode(['RESULT' => 'error', 'MESSAGE' => 'unauthorized']);
     die();
 }
 
 $json = file_get_contents('php://input');
+if (empty($json)) {
+    echo json_encode(['RESULT' => 'error', 'MESSAGE' => 'empty request body']);
+    die();
+}
+
 $arInput = json_decode($json, true);
+if (!is_array($arInput)) {
+    Debug::writeToFile([
+        'level'   => 'ERROR',
+        'message' => 'invalid json format received',
+    ], 'ParseError', $logFilePath);
 
-if (json_last_error() !== JSON_ERROR_NONE) {
     http_response_code(400);
-    header('Content-Type: application/json; charset=UTF-8');
-    echo json_encode(['RES' => 'error', 'MESS' => 'invalid json']);
+    echo json_encode(['RESULT' => 'error', 'MESSAGE' => 'Invalid json format']);
     die();
 }
 
-if (!is_array($arInput) || empty($arInput)) {
-    http_response_code(400);
-    header('Content-Type: application/json; charset=UTF-8');
-    echo json_encode(['RES' => 'err', 'MESS' => 'array is empty']);
+Debug::writeToFile([
+    'level'   => 'INFO',
+    'message' => 'интеграция началась',
+    'items_count' => count($arInput),
+], 'Start', $logFilePath);
+
+$cntAll = 0;
+$errorsCount = 0;
+
+if (!class_exists('\WebIT\Helpers\DivisionUpdaterHelper')) {
+    Debug::writeToFile([
+        'level'   => 'CRITICAL',
+        'message' => 'Helper class \WebIT\Helpers\DivisionUpdaterHelper not found',
+    ], 'DependencyError', $logFilePath);
+
+    http_response_code(500);
+    echo json_encode(['RESULT' => 'error', 'MESSAGE' => 'внутренняя ошибка сервера:отсутствует зависимость']);
     die();
 }
 
-\Bitrix\Main\Diag\Debug::writeToFile(
-    [
-        'ACTION' => 'интеграция началась',
-        'COUNT' => count($arInput),
-        'DATE' => 'date("d.m.Y H:i:s")'],
-    ['division_import'],
-    'division_import.log'
-);
+$DivisionUpdaterHelper = new \WebIT\Helpers\DivisionUpdaterHelper();
 
-$cntSucc = 0;
-$cntErr = 0;
-$errorsList = [];
+$connection = Application::getConnection();
+$connection->startTransaction();
 
-foreach ($arInput as $login => $code) {
+try {
+    foreach ($arInput as $login => $code) {
 
-    $login = trim((string)$login);
-    $code = trim((string)$code);
+        $login = trim((string)$login);
+        $code = trim((string)$code);
 
-    if ($login === '' || $code === '') {
-        $cntErr++;
-        continue;
-    }
-
-    try {
-        $userIterator = \Bitrix\Main\UserTable::getList([
-            'select' => ['ID'],
-            'filter' => ['=UF_LOGIN' => $login],
-            'limit' => 1
-        ]);
-
-        if ($userData = $userIterator->fetch()) {
-            $updateResult = \Bitrix\Main\UserTable::update($userData['ID'], [
-                'UF_CODE' => $code
-            ]);
-
-            if ($updateResult->isSuccess()) {
-                $cntSucc++;
-            } else {
-                $cntErr++;
-                $errorsList[] = "User ID {$userData['ID']} (Login: {$login}): " . implode(', ', $updateResult->getErrorMessages());
-            }
-        } else {
-            $cntErr++;
-            $errorsList[] = "User with UF_LOGIN '{$login}' not found";
+        if ($login === '' || $code === '') {
+            $errorsCount++;
+            continue;
         }
 
-    } catch (\Exception $e) {
-        $cntErr++;
-        $errorsList[] = "Exception for {$login}: " . $e->getMessage();
+        if (mb_strlen($login) > 255 || mb_strlen($code) > 255) {
+            $errorsCount++;
+            Debug::writeToFile([
+                'level'   => 'WARNING',
+                'message' => 'data too long, skipped',
+                'login_preview' => mb_substr($login, 0, 20) . '...',
+            ], 'Validation', $logFilePath);
+            continue;
+        }
 
-        \Bitrix\Main\Diag\Debug::writeToFile(
-            ['ERROR' => $e->getMessage(), 'TRACE' => $e->getTraceAsString()],
-                                             ['division_import_error'],
-                                             'division_import_errors.log'
-        );
+        $fields = [
+            'UF_LOGIN' => $login,
+            'UF_CODE'  => $code,
+        ];
+
+        $DivisionUpdaterHelper->addCodesBy1C($fields);
+        $cntAll++;
     }
+
+    $connection->commitTransaction();
+    $resultStatus = ($errorsCount === 0) ? 'success' : 'partial_success';
+
+} catch (\Throwable $e) {
+    $connection->rollbackTransaction();
+
+    echo json_encode(['RESULT' => 'error', 'MESSAGE' => 'Внутренняя ошибка сервера']);
+    die();
 }
 
-\Bitrix\Main\Diag\Debug::writeToFile(
-    [
-        'ACTION' => 'интеграция закончилась',
-        'SUCCESS' => $cntSucc,
-        'ERRORS' => $cntErr,
-        'ERROR_DETAILS' => $errorsList, // Детальный вывод ошибок, в лог не выводим без необходимости
-        'DATE' => 'date("d.m.Y H:i:s")']
-    ],
-    ['division_import'],
-    'division_import.log'
-);
+Debug::writeToFile([
+    'level'        => 'INFO',
+    'message'      => 'интеграция закончилась',
+    'processed'    => $cntAll,
+    'errors_count' => $errorsCount
+], 'Finish', $logFilePath);
 
 http_response_code(200);
-header('Content-Type: application/json; charset=UTF-8');
-
 echo json_encode([
-    'RESULT' => $cntErr === 0 ? 'success' : 'partial_success',
-    'ALL' => count($arInput),
-    'SUCCESS' => $cntSucc,
-    'ERRORS' => $cntErr
+    'ALL'          => $cntAll,
+    'RESULT'       => $resultStatus,
+    'ERRORS_COUNT' => $errorsCount
 ]);
-
 die();
